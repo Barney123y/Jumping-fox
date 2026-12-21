@@ -38,14 +38,10 @@
 <head>
 <script>
 /* ===== In-game error flag =====
-   Set DEBUG_ERRORS to false (or open the page with ?debug=0) to hide it. Open with ?debug=1 to force it on. */
+   The debug menu is OFF every time the game boots. Toggle it on the Account page, or open with ?debug=1. */
 (function () {
-  var DEBUG_ERRORS = true;
+  var DEBUG_ERRORS = false; // always off at boot; turn on from the Account page (this session) or with ?debug=1
   var DEBUG_KEY = 'jf_debug_overlay';
-  try {
-    var saved = localStorage.getItem(DEBUG_KEY);
-    if (saved !== null) DEBUG_ERRORS = saved !== '0';
-  } catch (e) {}
   try {
     var q = /[?&]debug=(\w+)/.exec(location.search);
     if (q) DEBUG_ERRORS = q[1] !== '0' && q[1] !== 'false';
@@ -25408,7 +25404,9 @@
       const isP2 = G.twoPlayer && p === fox2;
       const start = carCheckStart(isP2 ? { x: Math.max(40, lvl.start.x - 46), y: lvl.start.y } : lvl.start);
       const rider = p.attachedHamster;
-      resetPlayer(p, isP2 ? G.character2 : G.character, start);
+      // Online co-op: remote players keep THEIR OWN character on respawn (never the host's G.character)
+      const respawnChar = (p === fox) ? G.character : (p === fox2 ? G.character2 : (p.charIdx != null ? p.charIdx : G.character));
+      resetPlayer(p, respawnChar, start);
       if (rider) {
         rider.attach = null;
         rider.attachedHamster = null;
@@ -38168,16 +38166,22 @@
     if (ONLINE.mode === 'host') {
       let minX = Infinity, maxX = -Infinity;
       for (const p of activePlayers()) {
-        if (p.dead) continue;
-        minX = Math.min(minX, p.x);
-        maxX = Math.max(maxX, p.x + p.w);
+        // follow the entity each player is actually controlling (active squirrel, Lemur echo)
+        const ce = camEnt(p);
+        if (p.dead || ce.dead) continue;
+        minX = Math.min(minX, ce.x);
+        maxX = Math.max(maxX, ce.x + ce.w);
       }
-      if (minX === Infinity) { minX = fox.x; maxX = fox.x + fox.w; }
+      const hostE = camEnt(fox);
+      if (minX === Infinity) { minX = hostE.x; maxX = hostE.x + hostE.w; }
       const midX = (minX + maxX) / 2;
       let target = midX - W * 0.5 + 20;
       target = Math.max(0, Math.min(levelRight - W, target));
       if (minX < target + 60) target = minX - 60;
       if (maxX > target + W - 60) target = maxX + 60 - W;
+      // when the group is wider than the screen, the host's own character always stays in view
+      if (hostE.x < target + 60) target = hostE.x - 60;
+      if (hostE.x + hostE.w > target + W - 60) target = hostE.x + hostE.w + 60 - W;
       target = Math.max(0, Math.min(levelRight - W, target));
       cameraX += (target - cameraX) * 0.12;
       if (Math.abs(target - cameraX) < 0.5) cameraX = target;
