@@ -1783,8 +1783,12 @@
               <div class="shopCfgList" id="shopCfgPacks"></div>
               <h4 style="margin-top:14px">BUNDLES</h4>
               <div class="shopCfgList" id="shopCfgBundles"></div>
-              <h4 style="margin-top:14px">ROTATING BUNDLES (RANDOM, CHANGE EVERY 5 MINUTES)</h4>
-              <div class="cRow"><label><input type="checkbox" id="shopCfgRotOn"> Show in shop</label><label>Discount % <input type="number" id="shopCfgRotPct" min="0" max="90" step="1" style="width:90px"></label></div>
+              <h4 style="margin-top:14px">CREATE A BUNDLE</h4>
+              <div class="cRow">Bundle name <input id="shopBundleName" maxlength="60" placeholder="e.g. Dragon Collection"></div>
+              <div class="cRow">Skin IDs (comma-separated) <input id="shopBundleSkins" placeholder="fox_ember, monkey_ice" style="min-width:280px"></div>
+              <div class="cRow">Price in berries <input id="shopBundlePrice" type="number" min="0" max="1000000" value="300"></div>
+              <div class="cRow"><button type="button" id="shopBundleCreate">CREATE BUNDLE</button></div>
+              <div class="shopCfgList" id="shopAdminBundleList"></div>
               <div class="cRow" style="margin-top:14px"><button type="button" id="shopCfgSave">SAVE SHOP</button><button type="button" id="shopCfgUndo">UNDO CHANGES</button><button type="button" id="shopCfgDefaults">USE DEFAULTS</button></div>
               <div class="cMsg" id="shopCfgMsg" role="status"></div>
             </div>
@@ -17922,19 +17926,20 @@
   // PACK_COSTS stays untouched because it also values individual skins inside bundles.
   const SHOP_CFG_KEY = 'jumpingFoxShopCfg';
   function cleanShopCfg(d) {
-    const out = { packs: {}, bundles: {}, rot: { off: false, pct: null } };
+    const out = { packs: {}, bundles: {}, customBundles: [], rot: { off: true, pct: null } };
     const num = (v, max) => (typeof v === 'number' && isFinite(v) && v >= 0) ? Math.min(max, Math.round(v)) : null;
     for (const kind of ['packs', 'bundles']) {
       const src = (d && d[kind]) || {};
       for (const id in src) if (src[id]) out[kind][id] = { off: !!src[id].off, price: num(src[id].price, 1000000) };
     }
-    if (d && d.rot) out.rot = { off: !!d.rot.off, pct: num(d.rot.pct, 90) };
+    if (d && d.rot) out.rot = { off: true, pct: null };
+    if (d && Array.isArray(d.customBundles)) out.customBundles = d.customBundles.filter(b => b && typeof b.id === 'string' && typeof b.name === 'string' && Array.isArray(b.skinIds)).map(b => ({ id: b.id, name: b.name.slice(0,60), price: num(b.price,1000000) || 0, published: !!b.published, skinIds: b.skinIds.filter(x => typeof x === 'string').slice(0,100) }));
     return out;
   }
   let shopCfg = (function () { try { return cleanShopCfg(JSON.parse(localStorage.getItem(SHOP_CFG_KEY))); } catch (e) { return cleanShopCfg(null); } })();
   function packOnSale(id) { return !(shopCfg.packs[id] && shopCfg.packs[id].off); }
   function packPrice(id) { const c = shopCfg.packs[id]; return c && c.price !== null ? c.price : PACK_COSTS[id]; }
-  function bundleOnSale(b) { return b.limited ? !(shopCfg.bundles[b.id] && shopCfg.bundles[b.id].off) : !shopCfg.rot.off; }
+  function bundleOnSale(b) { return !!(b && b.adminCreated && b.published); }
   function priceBundle(b) {
     if (b.baseCost === undefined) b.baseCost = b.cost;
     if (b.limited) { const c = shopCfg.bundles[b.id]; b.cost = c && c.price !== null ? c.price : b.baseCost; }
@@ -23083,6 +23088,8 @@
     };
   }
   let ACTIVE_BUNDLES = [];
+  let ADMIN_BUNDLES = [];
+  function rebuildAdminBundles() { ADMIN_BUNDLES = (shopCfg.customBundles || []).filter(b => b.published).map(b => { const skins = b.skinIds.map(findSkinById).filter(Boolean); const fullPrice = skins.reduce((n,x)=>n+skinPrice(x),0); return { id:b.id, name:b.name, adminCreated:true, published:true, feature:skins[0], skins, fullPrice, cost:b.price }; }).filter(b=>b.skins.length >= 2); }
   let bundleRotateAt = Date.now() + BUNDLE_ROTATE_MS;
   // Limited-time bundles stay for a fixed window (two weeks) instead of
   // rotating away every 5 minutes. They're always rendered ahead of the
@@ -23304,7 +23311,8 @@
   }
   // Buy every skin in a bundle at once
   function buyBundle(p, bundleId) {
-    const b = PERMANENT_BUNDLES.concat(LIMITED_BUNDLES).concat(ACTIVE_BUNDLES).find(x => x.id === bundleId);
+    rebuildAdminBundles();
+    const b = ADMIN_BUNDLES.find(x => x.id === bundleId);
     if (!b) return { ok: false, msg: 'That bundle just rotated out!' };
     if (b.limited && b.expiresAt < Date.now()) return { ok: false, msg: 'That bundle just expired!' };
     if (!bundleOnSale(b)) return { ok: false, msg: 'That bundle is not on sale right now' };
@@ -26508,13 +26516,9 @@
     setMode(mode);
     window.jfShopBgEvents = () => VE.length;
   })();
-  // Bundles rotate on a real 5-minute clock in the background (not just while
-  // the shop is open) so the shop is genuinely different next time it opens.
-  rotateBundles();
-  setInterval(() => {
-    if (Date.now() >= bundleRotateAt) rotateBundles();
-    else updateBundleTimer();
-  }, 1000);
+  // Admin-created bundles are persistent; automatic five-minute rotation is disabled.
+  ACTIVE_BUNDLES = [];
+  LIMITED_BUNDLES = [];
   // ===== Alpha-Pack style pack opening (inspired by Rainbow Six Siege) =====
   // Pack drops in -> hold to unzip (light leaks out in the tier colour) -> flare
   // bursts and telegraphs the rarity -> one item is revealed -> open another.
@@ -27626,14 +27630,12 @@
         box.appendChild(row);
       });
     }
-    shopEl('shopCfgRotOn').checked = !shopCfg.rot.off;
-    shopEl('shopCfgRotPct').value = shopCfg.rot.pct === null ? '' : shopCfg.rot.pct;
-    shopEl('shopCfgRotPct').placeholder = Math.round((1 - BUNDLE_DISCOUNT) * 100);
+    shopRenderAdminBundles();
     SHOP_MGR.dirty = false;
   }
   function shopReadForm() {
     const val = el => el.value.trim() === '' ? null : Number(el.value);
-    const d = { packs: {}, bundles: {}, rot: { off: !shopEl('shopCfgRotOn').checked, pct: val(shopEl('shopCfgRotPct')) } };
+    const d = { packs: {}, bundles: {}, customBundles: shopCfg.customBundles || [], rot: { off: true, pct: null } };
     for (const kind of ['packs', 'bundles']) {
       document.querySelectorAll((kind === 'packs' ? '#shopCfgPacks' : '#shopCfgBundles') + ' .shopCfgRow').forEach(row => {
         const off = !row.querySelector('input[type=checkbox]').checked, price = val(row.querySelector('input[type=number]'));
@@ -27686,6 +27688,8 @@
     btn.disabled = false;
   }
   shopEl('shopSecManage').addEventListener('input', () => { SHOP_MGR.dirty = true; shopMsg('Unsaved changes'); });
+  function shopRenderAdminBundles() { const box=shopEl('shopAdminBundleList'); if(!box)return; box.innerHTML=''; (shopCfg.customBundles||[]).forEach(b=>{ const row=document.createElement('div'); row.className='shopCfgRow'; const title=document.createElement('strong'); title.textContent=b.name+' · '+b.price+' berries'; const toggle=document.createElement('input'); toggle.type='checkbox'; toggle.checked=!!b.published; toggle.title='Published in shop'; toggle.addEventListener('change',()=>{b.published=toggle.checked; SHOP_MGR.dirty=true; shopMsg('Unsaved changes');}); const del=document.createElement('button'); del.type='button'; del.textContent='DELETE'; del.addEventListener('click',()=>{shopCfg.customBundles=shopCfg.customBundles.filter(x=>x.id!==b.id); shopRenderAdminBundles(); SHOP_MGR.dirty=true; shopMsg('Unsaved changes');}); row.append(title,toggle,del); box.appendChild(row); }); }
+  shopEl('shopBundleCreate').addEventListener('click',()=>{ const name=shopEl('shopBundleName').value.trim(), ids=shopEl('shopBundleSkins').value.split(',').map(x=>x.trim()).filter(Boolean), price=Math.max(0,Math.min(1000000,Math.round(Number(shopEl('shopBundlePrice').value)||0))); const found=ids.map(findSkinById).filter(Boolean); if(!name||found.length<2||found.length!==ids.length){shopMsg('Enter a name and at least two valid skin IDs.');return;} shopCfg.customBundles.push({id:'admin_bundle_'+Date.now(),name,price,published:false,skinIds:ids}); shopRenderAdminBundles(); SHOP_MGR.dirty=true; shopMsg('Bundle created as unpublished. Tick it to add it to the shop, then Save shop.'); });
   shopEl('shopCfgSave').addEventListener('click', shopSave);
   shopEl('shopCfgUndo').addEventListener('click', () => { shopFillForm(); shopMsg(''); });
   shopEl('shopCfgDefaults').addEventListener('click', () => {
@@ -27752,7 +27756,8 @@
     const cont = document.getElementById('bundleGrid');
     if (!cont) return;
     cont.innerHTML = ''; cont.className = 'aaaGrid';
-    const list = LIMITED_BUNDLES.concat(ACTIVE_BUNDLES).filter(bundleOnSale);
+    rebuildAdminBundles();
+    const list = ADMIN_BUNDLES.filter(bundleOnSale);
     list.forEach(priceBundle);
     const timer = document.getElementById('bundleTimer');
     if (timer) timer.style.display = shopCfg.rot.off ? 'none' : '';
