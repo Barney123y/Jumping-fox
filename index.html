@@ -79613,6 +79613,8 @@
     sendAcc: 0,
     inSeq: 0, snapSeq: 0, lastSnapN: 0, lastSendT: 0, fullCount: 0, fullSig: '', forceFull: true,
     lastExtra: [], pendQ: [], holdSince: 0, smT: 0,
+    ticks: 0, lastFullN: 0, hostRate: 0.06, rateRef: null,
+    pred: null, predT: 0, predInp: null, predJump: false, inSig: '', step: 0, hist: new Map(), qStep: new Map(), selfAim: null,
     levelGen: 0,         // host: increments on every loadLevel
     lastSentLevelGen: -1,
     basePlatCount: 0,    // host: static/moving platform count before lily/obsidian
@@ -79847,7 +79849,8 @@
     try { if (ONLINE.peer) ONLINE.peer.destroy(); } catch (e) {}
     ONLINE.peer = null; ONLINE.conn = null;
     ONLINE.remote = []; ONLINE.conns = new Map(); ONLINE.buf = new Map();
-    ONLINE.snap = null; ONLINE.pending = null; ONLINE.pendQ = []; ONLINE.lastSnapN = 0; ONLINE.holdSince = 0; ONLINE.lastExtra = []; ONLINE.inSeq = 0; ONLINE.forceFull = true; ONLINE.mode = 'off';
+    ONLINE.snap = null; ONLINE.pending = null; ONLINE.pendQ = []; ONLINE.lastSnapN = 0; ONLINE.holdSince = 0; ONLINE.lastExtra = []; ONLINE.inSeq = 0; ONLINE.forceFull = true;
+    ONLINE.lastFullN = 0; ONLINE.rateRef = null; ONLINE.hostRate = 0.06; ONLINE.pred = null; ONLINE.predInp = null; ONLINE.hist.clear(); ONLINE.qStep.clear(); ONLINE.selfAim = null; ONLINE.mode = 'off';
     ONLINE.lastLevel = -1; ONLINE.lastLevelGen = -1; ONLINE.levelLoaded = false;
     ONLINE.lastSentLevelGen = -1; ONLINE.basePlatforms = []; ONLINE.levelCache.clear();
     ONLINE.myNetId = 0; ONLINE.myIdx = 0; ONLINE.hostPeerId = '';
@@ -79936,6 +79939,7 @@
   function setupHostConn(conn) {
     if (!ONLINE.conns.has(conn)) ONLINE.conns.set(conn, { rp: null });
     conn.on('open', () => {
+      netOpenFast(conn, d => onData(d));
       if (ONLINE.remote.length >= 3) {
         try { conn.send(JSON.stringify({ t: 'full' })); } catch (e) {}
         setTimeout(() => { try { conn.close(); } catch (e) {} }, 300);
@@ -79947,7 +79951,7 @@
       updateOnlineUI();
       setOnlineStatus('Guest connected — syncing loadout...', false);
     });
-    conn.on('data', d => {
+    const onData = d => {
       try { if (typeof d === 'string') d = JSON.parse(d); } catch (e) { return; }
       if (!d || d.t === undefined) return;
       if (d.t === 'hello') {
@@ -80000,7 +80004,7 @@
         if (!b) return;
         const inp = d.in || {};
         const stale = (d.q != null && entry.lastQ != null && d.q <= entry.lastQ);
-        if (d.q != null && !stale) entry.lastQ = d.q;
+        if (d.q != null && !stale) { entry.lastQ = d.q; entry.qTick = ONLINE.ticks; }
         if (!stale) b.held = {
           left: !!inp.left, right: !!inp.right,
           downHeld: !!inp.downHeld, jumpHeld: !!inp.jumpHeld, abilityHeld: !!inp.abilityHeld,
@@ -80042,7 +80046,8 @@
         updateLobbyList();
         sendSnapshots();
       }
-    });
+    };
+    conn.on('data', onData);
     conn.on('close', () => removeHostConn(conn));
     conn.on('error', () => { try { conn.close(); } catch (e) {} removeHostConn(conn); });
   }
@@ -80142,6 +80147,7 @@
     ONLINE.basePlatforms = [];
     ONLINE.levelCache.clear();
     ONLINE.snap = null; ONLINE.pending = null; ONLINE.pendQ = []; ONLINE.lastSnapN = 0; ONLINE.holdSince = 0; ONLINE.lastExtra = []; ONLINE.inSeq = 0; ONLINE.forceFull = true;
+    ONLINE.lastFullN = 0; ONLINE.rateRef = null; ONLINE.hostRate = 0.06; ONLINE.pred = null; ONLINE.predInp = null; ONLINE.hist.clear(); ONLINE.qStep.clear(); ONLINE.selfAim = null;
     onlinePlayers = [];
     G.twoPlayer = false; G.raceMode = false; splitActive = false;
     ONLINE.confirmedChar = ownsChar(fox, G.character) ? G.character : FREE_ROSTER[0];
@@ -80175,6 +80181,7 @@
       conn.on('open', () => {
         clearTimeout(ONLINE.connTimer);
         ONLINE.connTimer = null;
+        netOpenFast(conn, onData);
         setOnlineStatus('Connected! Syncing profile...', false);
         const prof = localOnlineProfile();
         try {
@@ -80187,7 +80194,7 @@
           }));
         } catch (e) {}
       });
-      conn.on('data', d => {
+      const onData = d => {
         try { if (typeof d === 'string') d = JSON.parse(d); } catch (e) { return; }
         if (!d || d.t === undefined) return;
         if (d.t === 'welcome') {
@@ -80204,12 +80211,13 @@
           ONLINE.levelCache.set(d.gen, d);
         } else if (d.t === 'snap') {
           if (d.n == null) { d.n = ONLINE.lastSnapN + ONLINE.pendQ.length + 1; d.full = 1; }
-          if (d.n > ONLINE.lastSnapN) {
+          if (d.n > ONLINE.lastSnapN || (d.full && d.n > ONLINE.lastFullN)) {
             ONLINE.pendQ.push(d);
             if (ONLINE.pendQ.length > 12) ONLINE.pendQ.splice(0, ONLINE.pendQ.length - 12);
           }
         }
-      });
+      };
+      conn.on('data', onData);
       conn.on('close', () => { clearOnlineTimers(); setOnlineStatus('The host connection closed.', true); setTimeout(onlineLeave, 400); });
       conn.on('error', err => { clearOnlineTimers(); setOnlineStatus('Room ' + c + ' could not connect (' + (err && err.type ? err.type : 'connection error') + '). Verify the code is current.', true); setTimeout(onlineLeave, 400); });
     });
@@ -80261,14 +80269,23 @@
       if (mouse.justPressed) pe.mousePressed = true;
       const now = performance.now();
       const edge = !!(pe.jumpPressed || pe.downPressed || pe.abilityPressed || pe.modePressed || pe.switchPressed || pe.mousePressed);
-      // ~30Hz steady; edges send immediately so jumps never feel late
-      if (edge || !ONLINE._lastInSend || now - ONLINE._lastInSend >= 32) {
-        ONLINE._lastInSend = now;
-        try { ONLINE.conn.send(JSON.stringify(guestInputPacket())); } catch (e) {}
+      ONLINE.predInp = inp;
+      if (inp.jumpPressed) ONLINE.predJump = true;
+      // Key changes go out instantly on the reliable channel; the steady refresh uses the fast one
+      const sig = [inp.left, inp.right, inp.jumpHeld, inp.downHeld, inp.abilityHeld].map(Boolean).join();
+      const urgent = edge || sig !== ONLINE.inSig;
+      if (urgent || !ONLINE._lastInSend || now - ONLINE._lastInSend >= 32) {
+        ONLINE._lastInSend = now; ONLINE.inSig = sig;
+        const msg = JSON.stringify(guestInputPacket());
+        ONLINE.qStep.set(ONLINE.inSeq, ONLINE.step);
+        ONLINE.qStep.delete(ONLINE.inSeq - 240);
+        if (urgent) { try { ONLINE.conn.send(msg); } catch (e) {} }
+        else netSendFast(ONLINE.conn, msg);
       }
     } else {
       mouse.justPressed = false;
       ONLINE._pendEdges = {};
+      ONLINE.predInp = null; ONLINE.predJump = false;
     }
     const overlayOpen = ACC_UI.overlay.classList.contains('show') || document.getElementById('skinShop').classList.contains('show') || document.getElementById('bpOverlay').classList.contains('show') || (document.getElementById('galleryOverlay').classList.contains('show') || (document.getElementById('bountyOverlay').classList.contains('show') || document.getElementById('achOverlay').classList.contains('show'))) || document.getElementById('editorOverlay').classList.contains('show');
     if (G.state === 'select' && !overlayOpen) {
@@ -80339,16 +80356,22 @@
         ONLINE.holdSince = 0;
         pq.sort((x, y) => x.n - y.n);
         for (const sn of pq) {
-          if (sn.n <= ONLINE.lastSnapN) continue;
+          if (sn.n <= ONLINE.lastSnapN) {
+            // A full packet that arrived late still carries berries, enemies, etc.
+            if (sn.full && sn.n > ONLINE.lastFullN && sn.gen === ONLINE.lastLevelGen) { netApplySlow(sn); ONLINE.lastFullN = sn.n; }
+            continue;
+          }
           if (sn !== last && !sn.full) continue;               // skip superseded fast snapshots
           ONLINE.snap = sn;
           applySnapshot(sn);
+          if (sn.full) ONLINE.lastFullN = sn.n;
         }
         ONLINE.lastSnapN = Math.max(ONLINE.lastSnapN, last.n);
         pq.length = 0;
       }
     }
     netSmoothStep();
+    netPredict();
     // Independent local camera for each guest (follows camEnt(fox))
     if (G.state === 'playing' || G.state === 'celebrate') {
       const ce = camEnt(fox);
@@ -80567,9 +80590,9 @@
   })();
   // ---- Network tuning (lag fix) ----
   const NET_SEND_MS = 28;          // snapshot cadence (~30/s)
-  const NET_FULL_EVERY = 4;        // every 4th snapshot also carries slow-changing data
+  const NET_FULL_EVERY = 6;        // every 6th snapshot also carries slow-changing data
   const NET_MAX_BUFFERED = 65536;  // skip a send instead of queueing behind a slow link (stops lag build-up)
-  const NET_SMOOTH_MS = 24;        // render smoothing time-constant for networked entities
+  const NET_SMOOTH_MS = 35;        // render smoothing time-constant for networked entities
   function netRound(k, v) {
     if (typeof v !== 'number' || v % 1 === 0) return v;
     // 0.01 precision is plenty for positions/velocities and keeps packets smaller
@@ -80630,6 +80653,10 @@
       s.players[0].netHat = hatFor(fox, G.character) || 0;
     }
     for (const rp of ONLINE.remote) s.players.push(serPlayer(rp));
+    // Tell each guest which of its inputs this state includes (for prediction)
+    s.ht = ONLINE.ticks;
+    s.ack = {};
+    for (const e of ONLINE.conns.values()) if (e.rp && e.lastQ != null) s.ack[e.rp.netId] = [e.lastQ, ONLINE.ticks - e.qTick];
     return s;
   }
   function sendSnapshots() {
@@ -80637,67 +80664,155 @@
     const sig = snapSig();
     const full = ONLINE.forceFull || sig !== ONLINE.fullSig || (ONLINE.fullCount++ % NET_FULL_EVERY === 0);
     if (full) { ONLINE.fullSig = sig; ONLINE.forceFull = false; ONLINE.fullCount = 1; }
-    const msg = JSON.stringify(buildSnapshot(full), netRound);
-    // Tiny kinematics-only fallback when the link is backed up (keeps motion alive)
-    let slimMsg = null;
-    const slim = () => {
-      if (slimMsg) return slimMsg;
-      const players = [];
-      players.push(serPlayer(fox));
-      players[0].netId = 0;
-      players[0].charIdx = G.character;
-      for (const rp of ONLINE.remote) players.push(serPlayer(rp));
-      slimMsg = JSON.stringify({
-        t: 'snap', v: 3, n: ++ONLINE.snapSeq, full: 0, gen: ONLINE.levelGen, slim: 1,
-        g: { levelIndex: G.levelIndex, score: G.score, lives: G.lives, berriesCollected: G.berriesCollected,
-             timer: G.timer, levelTimer: G.levelTimer, state: G.state, celebrateTimer: G.celebrateTimer },
-        players: players,
-        ef: enemies.map(e => [e.x, e.y, e.dir || 1, e.dead ? 1 : 0, e.deadTimer || 0, e.gooTimer || 0, e.soakedTimer || 0,
-          e.grounded ? 1 : 0, e.groundedY || 0, e.possessed ? 1 : 0, e.t || 0])
-      }, netRound);
-      return slimMsg;
-    };
+    const snap = buildSnapshot(full);
+    const msg = JSON.stringify(snap, netRound);
+    let lean = full ? null : msg;
+    const getLean = () => lean || (lean = JSON.stringify(Object.assign({}, snap, {
+      full: 0, popups: undefined, extraPlats: undefined, berries: undefined, hearts: undefined,
+      enemies: undefined, goo: undefined, particles: undefined }), netRound));
     for (const conn of ONLINE.conns.keys()) {
       if (!conn || !conn.open) continue;
       const dc = conn.dataChannel;
-      const buffered = dc ? dc.bufferedAmount : 0;
-      if (buffered > NET_MAX_BUFFERED) {
-        if (full) ONLINE.forceFull = true;
-        // Still try a slim packet if buffer is not extreme
-        if (buffered < NET_MAX_BUFFERED * 2) {
-          try { conn.send(slim()); } catch (e) {}
-        }
-        continue;
-      }
-      try { conn.send(msg); } catch (e) {}
+      // Full state must arrive (reliable). Movement updates may be dropped (fast).
+      if (full && !(dc && dc.bufferedAmount > NET_MAX_BUFFERED)) { try { conn.send(msg); } catch (e) {} }
+      else { if (full) ONLINE.forceFull = true; netSendFast(conn, getLean()); }
     }
   }
   function hostTick() {
+    ONLINE.ticks++;
     if (ONLINE.levelGen !== ONLINE.lastSentLevelGen && (G.state === 'playing' || G.state === 'celebrate')) {
       sendLevelPacket();
     }
     const now = performance.now();
-    // Mild adaptive cadence: back off a little on congested links (max ~40ms)
-    let interval = NET_SEND_MS;
+    if (now - ONLINE.lastSendT >= NET_SEND_MS) { ONLINE.lastSendT = now; sendSnapshots(); }
+  }
+  // ---- Fast channel: unordered, stale packets are dropped instead of queueing ----
+  function netOpenFast(conn, onData) {
     try {
-      let worst = 0;
-      for (const conn of ONLINE.conns.keys()) {
-        const dc = conn && conn.dataChannel;
-        if (dc && dc.bufferedAmount > 8192) worst = Math.max(worst, dc.bufferedAmount);
-      }
-      if (worst > 16384) interval = 40;
-      else if (worst > 8192) interval = 34;
+      if (conn._fast || !conn.peerConnection) return;
+      const c = conn.peerConnection.createDataChannel('jf-fast', { negotiated: true, id: 900, ordered: false, maxPacketLifeTime: 90 });
+      c.onmessage = e => onData(e.data);
+      conn._fast = c;
     } catch (e) {}
-    if (now - ONLINE.lastSendT >= interval) { ONLINE.lastSendT = now; sendSnapshots(); }
+  }
+  function netSendFast(conn, msg) {
+    const c = conn._fast;
+    if (c && c.readyState === 'open') {
+      if (c.bufferedAmount > 32768) return;
+      try { c.send(msg); return; } catch (e) {}
+    }
+    try { conn.send(msg); } catch (e) {}
+  }
+  function netApplySlow(s) {
+    if (s.berries) berries = s.berries.map(b => ({ x: b[0], y: b[1], taken: !!b[2] }));
+    if (s.hearts) hearts = s.hearts.map(h => ({ x: h[0], y: h[1], taken: !!h[2] }));
+    if (s.popups) popups = s.popups.map(pp => ({ x: pp[0], y: pp[1], text: pp[2], life: pp[3], maxLife: pp[4] }));
+    if (s.goo) gooPads = s.goo.map(gp => ({ x: gp[0], y: gp[1], w: gp[2], h: gp[3], life: gp[4], maxLife: gp[5] }));
+    if (s.extraPlats && ONLINE.basePlatforms.length) { ONLINE.lastExtra = s.extraPlats; platforms = ONLINE.basePlatforms.concat(s.extraPlats); }
+    if (s.enemies && s.enemies.length !== enemies.length) enemies = s.enemies.map(e => Object.assign({}, e, { dead: !!e.dead, grounded: !!e.grounded, possessed: !!e.possessed }));
+  }
+
+  // ---- Client-side prediction: the guest's own hero responds instantly ----
+  // Covers running and jumping. Abilities and special states follow the host.
+  function netCanPredict() {
+    const p = fox;
+    return G.state === 'playing' && ONLINE.levelLoaded && !!ONLINE.predInp && !p.dead && !(p.spawnAnim > 0) && !p.isSquirrel &&
+      !(p.attach || p.possess || p.grapple || p.pull || p.swinging || p.climbing || p.dashing || p.sliding ||
+        p.rolling || p.snowball || p.hovering || p.surfing || p.phasing || p.charging || p.waterJetting);
+  }
+  function netPredStep(q, inp) {
+    const p = fox, id = CHARACTERS[p.charIdx] ? CHARACTERS[p.charIdx].id : '';
+    const spd = MOVE_SPEED * (id === 'lavi' ? 0.66 : 1) * (id === 'iron' && p.shieldUp ? 0.5 : 1) * (q.sticky ? 0.45 : 1);
+    if (inp.left && !inp.right) { q.vx = -spd; q.facing = -1; }
+    else if (inp.right && !inp.left) { q.vx = spd; q.facing = 1; }
+    else q.vx *= (q.ice && id !== 'penguin') ? 0.985 : (q.sticky ? 0.88 : 0.7);
+    if (ONLINE.predJump) { q.buf = 9; ONLINE.predJump = false; }
+    const jump = () => { q.vy = JUMP_VEL * jumpMult(p); q.onGround = false; q.coyote = 0; q.buf = 0; };
+    if (q.buf > 0 && (q.onGround || q.coyote > 0)) jump();
+    if (q.vy < 0 && !inp.jumpHeld) q.vy += levelJumpCut();
+    q.vy = Math.min(15, q.vy + levelGravity());
+    if ((id === 'owl' && inp.abilityHeld) || id === 'kaleido') q.vy = Math.min(q.vy, id === 'owl' ? 1.1 : 3);
+    const px = q.x, py = q.y, w = p.w, h = p.h;
+    q.x += q.vx; q.y += q.vy;
+    q.onGround = false; q.ice = false; q.sticky = false;
+    for (const pl of platforms) {
+      if (!cloudSolid(pl)) continue;
+      const over = q.x + w > pl.x + 1 && q.x < pl.x + pl.w - 1;
+      if (q.vy >= 0 && over && py + h <= pl.y + 4 && q.y + h >= pl.y - 4) {
+        q.y = pl.y - h; q.vy = 0; q.onGround = true; q.ice = !!pl.ice; q.sticky = !!pl.sticky;
+        if (pl.bounce) { q.vy = -16.5; q.onGround = false; }
+      } else if (q.vy < 0 && over && py + h >= pl.y + pl.h - 4 && q.y <= pl.y + pl.h + 4) {
+        q.y = pl.y + pl.h; q.vy = 0;
+      } else if (q.y + h > pl.y + 6 && q.y < pl.y + pl.h - 6) {
+        if (px + w <= pl.x && q.x + w > pl.x) q.x = pl.x - w;
+        else if (px >= pl.x + pl.w && q.x < pl.x + pl.w) q.x = pl.x + pl.w;
+      }
+    }
+    if (q.onGround) q.coyote = 7; else if (q.coyote > 0) q.coyote--;
+    if (q.buf > 0) { q.buf--; if (q.onGround) jump(); }
+  }
+  function netPredict() {
+    const now = performance.now();
+    const dt = Math.min(100, now - (ONLINE.predT || now)); ONLINE.predT = now;
+    if (!netCanPredict()) { ONLINE.pred = null; ONLINE.predJump = false; return; }
+    let q = ONLINE.pred;
+    if (!q || q.gen !== ONLINE.lastLevelGen) {
+      q = ONLINE.pred = { gen: ONLINE.lastLevelGen, x: fox.x, y: fox.y, vx: fox.vx || 0, vy: fox.vy || 0, facing: fox.facing,
+        onGround: fox.onGround, coyote: 0, buf: 0, acc: 0, first: ONLINE.step + 1 };
+      ONLINE.hist.clear();
+    }
+    // Step at the host's frame rate so both sides move at the same speed
+    q.acc = Math.min(6, q.acc + dt * ONLINE.hostRate);
+    while (q.acc >= 1) {
+      q.acc--;
+      netPredStep(q, ONLINE.predInp);
+      ONLINE.hist.set(++ONLINE.step, { x: q.x, y: q.y });
+      ONLINE.hist.delete(ONLINE.step - 240);
+    }
+    fox.x = q.x; fox.y = q.y; fox.vx = q.vx; fox.vy = q.vy; fox.facing = q.facing; fox.onGround = q.onGround;
+  }
+  function netReconcile(s, ps) {
+    const now = performance.now();
+    if (s.ht != null) {
+      const r = ONLINE.rateRef;
+      if (!r || s.ht < r.ht) ONLINE.rateRef = { ht: s.ht, t: now };
+      else if (now - r.t > 1000) {
+        ONLINE.hostRate = Math.max(0.02, Math.min(0.24, (s.ht - r.ht) / (now - r.t)));
+        ONLINE.rateRef = { ht: s.ht, t: now };
+      }
+    }
+    const q = ONLINE.pred, ack = s.ack && ps && s.ack[ps.netId];
+    if (!q || !ack || !ONLINE.qStep.has(ack[0])) return;
+    const k = Math.min(ONLINE.step, ONLINE.qStep.get(ack[0]) + ack[1]);
+    const was = ONLINE.hist.get(k);
+    if (!was || k < q.first) return;
+    const ex = ps.x - was.x, ey = ps.y - was.y, d2 = ex * ex + ey * ey;
+    if (d2 > 120 * 120) { // respawn, teleport or big knockback: trust the host
+      q.x = ps.x; q.y = ps.y; q.vx = ps.vx; q.vy = ps.vy; ONLINE.hist.clear(); q.first = ONLINE.step + 1; return;
+    }
+    if (d2 < 4) return;
+    if (d2 > 30 * 30) { q.vx = ps.vx; q.vy = ps.vy; }
+    const ax = ex * 0.15, ay = ey * 0.15;
+    q.x += ax; q.y += ay;
+    for (const h of ONLINE.hist.values()) { h.x += ax; h.y += ay; }
   }
   // Guest: new network objects start at the old on-screen position and glide to the new target.
   function netAdopt(o, prev) {
     if (!o) return;
-    o._tx = o.x; o._ty = o.y;
+    netAim(o, o.x, o.y, prev);
     if (prev && prev.x != null && prev.y != null) {
       const dx = prev.x - o.x, dy = prev.y - o.y;
       if (dx * dx + dy * dy < 40000) { o.x = prev.x; o.y = prev.y; }
     }
+  }
+  function netAim(o, x, y, prev) {
+    const now = performance.now();
+    let vx = 0, vy = 0;
+    if (prev && prev._tx !== undefined) {
+      const gap = Math.max(16, now - prev._at), dx = x - prev._tx, dy = y - prev._ty;
+      if (dx * dx + dy * dy < 10000) { vx = dx / gap; vy = dy / gap; }
+    }
+    o._tx = x; o._ty = y; o._vx = vx; o._vy = vy; o._at = now;
   }
   function netSmoothStep() {
     const now = performance.now();
@@ -80706,13 +80821,16 @@
     const a = 1 - Math.exp(-dt / NET_SMOOTH_MS);
     const mv = o => {
       if (!o || o._tx === undefined || o.x == null) return;
-      const dx = o._tx - o.x, dy = o._ty - o.y;
+      const age = Math.min(70, now - (o._at || now));
+      const dx = o._tx + (o._vx || 0) * age - o.x, dy = o._ty + (o._vy || 0) * age - o.y;
       if (dx * dx + dy * dy > 40000) { o.x = o._tx; o.y = o._ty; return; }
       o.x += dx * a; o.y += dy * a;
-      if (Math.abs(o._tx - o.x) < 0.05) o.x = o._tx;
-      if (Math.abs(o._ty - o.y) < 0.05) o.y = o._ty;
     };
-    if (G.state === 'playing' || G.state === 'celebrate') mv(fox);
+    if ((G.state === 'playing' || G.state === 'celebrate') && !ONLINE.pred) mv(fox);
+    // Projectiles keep flying between packets
+    const steps = dt * ONLINE.hostRate;
+    for (const f of bossFire) { f.x += (f.vx || 0) * steps; f.y += (f.vy || 0) * steps; }
+    for (const ic of icicles) if (ic.falling) ic.y += (ic.vy || 0) * steps;
     for (const p of onlinePlayers) { mv(p); if (p.mate) mv(p.mate); }
     for (const e of enemies) mv(e);
     mv(boss);
@@ -80829,7 +80947,7 @@
           const bp = ONLINE.basePlatforms[mp[0]];
           if (bp) {
             if (bp._tx === undefined) { bp.x = mp[1]; bp.y = mp[2]; }
-            bp._tx = mp[1]; bp._ty = mp[2];
+            netAim(bp, mp[1], mp[2], bp);
             if (mp[3] != null) bp.life = mp[3];
           }
         }
@@ -80855,7 +80973,7 @@
     } else if (Array.isArray(s.ef) && s.ef.length === enemies.length) {
       for (let i = 0; i < enemies.length; i++) {
         const e = enemies[i], f = s.ef[i];
-        e._tx = f[0]; e._ty = f[1]; e.dir = f[2]; e.dead = !!f[3]; e.deadTimer = f[4];
+        netAim(e, f[0], f[1], e); e.dir = f[2]; e.dead = !!f[3]; e.deadTimer = f[4];
         e.gooTimer = f[5]; e.soakedTimer = f[6]; e.grounded = !!f[7]; e.groundedY = f[8];
         e.possessed = !!f[9]; e.t = f[10];
       }
@@ -80893,7 +81011,8 @@
     const pfx = fox.x, pfy = fox.y;
     if (g.state !== 'select') {
       for (const k of Object.keys(fox)) { if (k in self) fox[k] = self[k]; }
-      fox._tx = fox.x; fox._ty = fox.y;
+      netAim(fox, fox.x, fox.y, ONLINE.selfAim);
+      ONLINE.selfAim = { _tx: fox._tx, _ty: fox._ty, _at: fox._at };
       if (prevState === g.state && (g.state === 'playing' || g.state === 'celebrate')) {
         const dx = pfx - fox.x, dy = pfy - fox.y;
         if (dx * dx + dy * dy < 40000) { fox.x = pfx; fox.y = pfy; }
@@ -80924,6 +81043,7 @@
         document.getElementById('gameOver').classList.remove('show');
       }
     }
+    netReconcile(s, players[selfIdx]);
     updateHUD();
   }
 
